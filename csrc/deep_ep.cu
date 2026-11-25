@@ -1524,7 +1524,14 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     auto hidden = static_cast<int>(x.size(2));
     auto num_local_experts = num_experts / num_ranks, num_topk = static_cast<int>(topk_weights.size(1));
     auto num_combined_tokens = static_cast<int>(topk_weights.size(0));
-    auto global_atomic_counter = torch::zeros({1}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    // The send-only launch returns before the grid barrier. Its paired EP512 receive
+    // kernel takes no grid counter, so this split path can skip the zero-fill launch.
+    const bool skips_grid_barrier = return_recv_hook && !enable_combine_overlap &&
+        internode_ll::uses_ep512_combine_recv(num_device_sms, num_experts, num_ranks, hidden,
+                                              num_topk, use_logfmt, combine_wait_recv_cost_stats.has_value());
+    auto counter_options = torch::dtype(torch::kInt32).device(torch::kCUDA);
+    auto global_atomic_counter = skips_grid_barrier ? torch::empty({1}, counter_options)
+                                                    : torch::zeros({1}, counter_options);
     // Buffer control
     LowLatencyLayout layout(rdma_buffer_ptr, num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts, enable_dispatch_ll_layered);
     EP_HOST_ASSERT(layout.total_bytes <= num_rdma_bytes);

@@ -147,7 +147,7 @@ __forceinline__ __device__ void pack_quantized_values(
     }
 }
 
-template <int kHidden, int kQuantType=0, int kQuantGroupSize=0, int kMaxNumWarps=16>
+template <int kHidden, int kQuantType=0, int kQuantGroupSize=0, int kMaxNumWarps=16, bool kSingleWaveRoutes=false, bool kSplitCleanGate=false>
 __global__ __launch_bounds__(16 * kWarpSize, 1) void
     dispatch(void* packed_recv_x, void* packed_recv_x_scales,
              int* packed_recv_src_info, int64_t* packed_recv_layout_range,
@@ -349,11 +349,35 @@ __global__ __launch_bounds__(16 * kWarpSize, 1) void
                 next_clean[i] = 0;
 
             // Notify before executing `int_p`
-            syncwarp();
-            #pragma unroll
-            for (int i = lane_id; i < num_experts; i += kWarpSize)
-                atomic_add_release_global(atomic_finish_counter_per_expert + i, FINISHED_SUM_TAG);
+            if constexpr (kSplitCleanGate) {
+                // The gate is private to this dispatch and zeroed before launch.
+                // Complete all 64 lanes' stores before lane 0 releases it.
+                __threadfence_system();
+                syncwarp();
+                if (lane_id == 0)
+                    atomic_add_release_global(global_atomic_counter, 1);
+            } else {
+                syncwarp();
+                #pragma unroll
+                for (int i = lane_id; i < num_experts; i += kWarpSize)
+                    atomic_add_release_global(atomic_finish_counter_per_expert + i, FINISHED_SUM_TAG);
+            }
         }
+    }
+    if constexpr (kSingleWaveRoutes) {
+        // All local routes fit in one wave. Count a group's expert in parallel
+        // with the other groups, including experts with no routes this step.
+        if (responsible_expert_idx < num_experts && sub_warp_id == 0) {
+            const int routed_expert = lane_id < num_tokens * num_topk
+                ? static_cast<int>(__ldg(topk_idx + lane_id)) : -1;
+            const int count = __popcll(__ballot(routed_expert == responsible_expert_idx));
+            if (lane_id == 0) {
+                shared_num_tokens_sent_per_expert[warp_group_id] = count;
+                if constexpr (!kSplitCleanGate)
+                    atomic_add_release_global(atomic_finish_counter_per_expert + responsible_expert_idx, FINISHED_SUM_TAG - count);
+            }
+        }
+    } else if (warp_id == num_warps - 1) {
         // This SM should be responsible for some destination experts, read `topk_idx` for them
         int expert_count[kMaxNumWarps] = {0};
         const auto expert_begin_idx = sm_id * num_warp_groups;
@@ -377,6 +401,10 @@ __global__ __launch_bounds__(16 * kWarpSize, 1) void
             }
         }
     }
+    if constexpr (kSplitCleanGate) {
+        if (thread_id == 0)
+            while (!ld_acquire_global(global_atomic_counter)) {}
+    }
     __syncthreads();
 
     // Issue count sends
@@ -386,7 +414,13 @@ __global__ __launch_bounds__(16 * kWarpSize, 1) void
         const auto num_tokens_sent = shared_num_tokens_sent_per_expert[responsible_expert_idx - sm_id * num_warp_groups];
 
         // Wait local sends issued and send expert counts
-        while (ld_acquire_global(atomic_finish_counter_per_expert + responsible_expert_idx) != FINISHED_SUM_TAG * 2);
+        if constexpr (kSplitCleanGate) {
+            // Only completed local payload sends increment this counter.
+            if (num_tokens_sent != 0)
+                while (ld_acquire_global(atomic_finish_counter_per_expert + responsible_expert_idx) != num_tokens_sent) {}
+        } else {
+            while (ld_acquire_global(atomic_finish_counter_per_expert + responsible_expert_idx) != FINISHED_SUM_TAG * 2);
+        }
 
         auto dst_ptr = rdma_recv_count + dst_expert_local_idx * num_ranks + rank;
         uint64_t p2p_ptr = internode::shmem_get_p2p_ptr((void*)dst_ptr, rank, dst_rank);
@@ -565,6 +599,15 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
             case 4: dispatch_func = dispatch<hidden, 4, 128, kMaxNumWarps>; break;  \
         }                                                                           \
     }                                                                               \
+    if constexpr (hidden == 4096) {                                                 \
+        if (quant_type == 1 && quant_group_size == 0 && num_experts == 512 &&       \
+            num_ranks == 8 && num_topk > 0 && num_tokens <= kWarpSize / num_topk)   \
+            dispatch_func = dispatch<4096, 1, 0, kMaxNumWarps, true>;               \
+        if (phases == LOW_LATENCY_SEND_PHASE && num_device_sms == 80 &&            \
+            quant_type == 1 && quant_group_size == 0 && num_experts == 512 &&       \
+            num_ranks == 8 && num_topk == 6 && num_tokens <= kWarpSize / 6)        \
+            dispatch_func = dispatch<4096, 1, 0, kMaxNumWarps, true, true>;         \
+    }                                                                               \
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, dispatch_func,                              \
         packed_recv_x, packed_recv_x_scales,                                        \
         packed_recv_src_info, packed_recv_layout_range, packed_recv_count,          \
@@ -583,7 +626,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
 #undef DISPATCH_LAUNCH_CASE
 }
 
-template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kMaxNumWarps=16>
+template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kMaxNumWarps=16, bool kCtaFinish=false>
 __global__ __launch_bounds__(16 * kWarpSize, 1) void
 combine(void* combined_x,
         void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
@@ -817,9 +860,18 @@ combine(void* combined_x,
                 st_na_release(reinterpret_cast<int *>(p2p_ptr), 1);
             }
 
-            atomic_add_release_global(atomic_clean_flag, -1);
+            if constexpr (!kCtaFinish)
+                atomic_add_release_global(atomic_clean_flag, -1);
         }
         syncwarp();
+    }
+    if constexpr (kCtaFinish) {
+        // Every group still publishes its own destination flag. Consume this
+        // CTA's clean tickets together only after all group leaders posted.
+        __syncthreads();
+        const int finished = min(num_warp_groups, num_experts - sm_id * num_warp_groups);
+        if (thread_id == 0 && finished > 0)
+            atomic_add_release_global(atomic_clean_flag, -finished);
     }
 
     // Receiving phase
@@ -962,6 +1014,84 @@ LOW_LATENCY_COMBINE_RECV:
     }
 }
 
+// A split receive hook can drain completion flags and reduce independent tokens
+// concurrently. One block drains every flag before this operation returns, even
+// when there are no tokens. This is required before reusing the ping-pong slots.
+__device__ __forceinline__ bool wait_combine_ep512_flag(const int64_t* flags, int expert) {
+    auto flag = reinterpret_cast<const int*>(flags + expert);
+    if (ld_acquire_sys_global(flag) != 0)
+        return true;
+    const uint64_t start = wall_clock64();
+    while (ld_acquire_sys_global(flag) == 0) {
+        if (wall_clock64() - start > NUM_TIMEOUT_CYCLES)
+            return false;
+    }
+    return true;
+}
+
+__global__ __launch_bounds__(512) void combine_recv_ep512(
+        void* combined_x, const void* recv_x, const int64_t* flags,
+        const int64_t* topk_idx, const float* topk_weights,
+        int num_tokens, int capacity, int rank) {
+    constexpr int kLocalExperts = 64;
+    constexpr int kHidden = 4096;
+    constexpr int kTopK = 6;
+    constexpr int kElems = sizeof(int4) / sizeof(hip_bfloat16);
+    constexpr int kVectors = kHidden / kElems;
+    constexpr int kSlotBytes = kHidden * sizeof(hip_bfloat16)
+        + (kHidden / QUANTIZATION_GROUPSIZE) * sizeof(__hip_bfloat162);
+    static_assert(kVectors == 512 && kSlotBytes % sizeof(int4) == 0);
+    const int tid = threadIdx.x;
+    if (blockIdx.x == 0) {
+        if (!wait_combine_ep512_flag(flags, tid)) {
+            printf("Warning: DeepEP timeout for combine receive, rank %d, local_expert_idx %d, src_rank %d\n",
+                   rank, tid % kLocalExperts, tid / kLocalExperts);
+        }
+        return;
+    }
+
+    __shared__ int ids[kTopK];
+    __shared__ float weights[kTopK];
+    for (int token = blockIdx.x - 1; token < num_tokens; token += gridDim.x - 1) {
+        if (tid < kTopK) {
+            const int i = token * kTopK + tid;
+            const int expert = static_cast<int>(__ldg(topk_idx + i));
+            ids[tid] = expert;
+            weights[tid] = __ldg(topk_weights + i);
+            if (expert >= 0)
+                wait_combine_ep512_flag(flags, expert);
+        }
+        __syncthreads();
+
+        float sums[kElems] = {};
+        #pragma unroll
+        for (int i = 0; i < kTopK; ++i) {
+            if (ids[i] < 0)
+                continue;
+            const size_t slot = static_cast<size_t>(ids[i]) * capacity + token;
+            const auto row = static_cast<const uint8_t*>(recv_x) + slot * kSlotBytes;
+            int4 packed = ld_nc_global(reinterpret_cast<const int4*>(row) + tid);
+            const auto values = reinterpret_cast<const hip_bfloat16*>(&packed);
+            #pragma unroll
+            for (int j = 0; j < kElems; ++j)
+                sums[j] += static_cast<float>(values[j]) * weights[i];
+        }
+        int4 packed;
+        auto values = reinterpret_cast<hip_bfloat16*>(&packed);
+        #pragma unroll
+        for (int j = 0; j < kElems; ++j)
+            values[j] = static_cast<hip_bfloat16>(sums[j]);
+        static_cast<int4*>(combined_x)[static_cast<size_t>(token) * kVectors + tid] = packed;
+        __syncthreads();
+    }
+}
+
+bool uses_ep512_combine_recv(int num_device_sms, int num_experts, int num_ranks,
+                             int hidden, int num_topk, bool use_logfmt, bool collect_wait_stats) {
+    return num_device_sms == 80 && num_experts == 512 && num_ranks == 8 && hidden == 4096 &&
+           num_topk == 6 && !use_logfmt && !collect_wait_stats;
+}
+
 void combine(void* combined_x,
              void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
              const void* x, const int64_t* topk_idx, const float* topk_weights,
@@ -974,6 +1104,17 @@ void combine(void* combined_x,
              bool use_logfmt,
              void* workspace, int num_device_sms, hipStream_t stream,
              int phases, bool zero_copy) {
+    if (phases == LOW_LATENCY_RECV_PHASE &&
+        uses_ep512_combine_recv(num_device_sms, num_experts, num_ranks, hidden, num_topk,
+                               use_logfmt, combine_wait_recv_cost_stats != nullptr)) {
+        const int blocks = 1 + min(num_combined_tokens, 32);
+        SETUP_LAUNCH_CONFIG(blocks, 512, stream);
+        auto recv_func = combine_recv_ep512;
+        LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, recv_func, combined_x, rdma_recv_x, rdma_recv_flag,
+                                      topk_idx, topk_weights, num_combined_tokens,
+                                      num_max_dispatch_tokens_per_rank, rank);
+        return;
+    }
     constexpr int kMaxNumWarps = 8;
     constexpr int kNumMaxTopk = 11;
     const int num_warp_groups = ceil_div(num_experts, num_device_sms);
@@ -995,6 +1136,12 @@ void combine(void* combined_x,
     auto combine_func = use_logfmt ?                                           \
          combine<true, hidden, kNumMaxTopk, kMaxNumWarps> :                    \
          combine<false, hidden, kNumMaxTopk, kMaxNumWarps>;                    \
+    if constexpr (hidden == 4096) {                                            \
+        if (phases == LOW_LATENCY_SEND_PHASE && num_device_sms == 80 &&        \
+            num_experts == 512 && num_ranks == 8 && num_topk == 6 &&           \
+            !use_logfmt)                                                       \
+            combine_func = combine<false, 4096, kNumMaxTopk, kMaxNumWarps, true>; \
+    }                                                                          \
     LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_func,                          \
         combined_x, rdma_recv_x, rdma_recv_flag, rdma_send_x,                  \
         x, topk_idx, topk_weights, src_info, layout_range,                     \

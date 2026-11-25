@@ -167,6 +167,9 @@ void dispatch_ll_layered(bool dispatch_ll_dispatch_opt,
                 void* workspace, int num_device_sms,
                 hipStream_t stream, int phases);
 
+bool uses_ep512_combine_recv(int num_device_sms, int num_experts, int num_ranks,
+                             int hidden, int num_topk, bool use_logfmt, bool collect_wait_stats);
+
 void combine(void* combined_x,
                 void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
                 const void* x, const int64_t* topk_idx, const float* topk_weights,
