@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import os
+from functools import wraps
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
@@ -11,6 +12,17 @@ from . import deep_ep_cpp
 from .deep_ep_cpp import Config, EventHandle
 
 from .utils import EventOverlap, check_nvlink_connections
+
+
+def _accept_dispatch_weights(dispatch):
+    @wraps(dispatch)
+    def wrapped(self, x, topk_idx, *args, **kwargs):
+        # The TokenFlow vendor ABI also passes weights as the third argument.
+        # This native dispatch transports activations and expert IDs only.
+        if args and (torch.is_tensor(args[0]) or args[0] is None):
+            args = args[1:]
+        return dispatch(self, x, topk_idx, *args, **kwargs)
+    return wrapped
 
 
 class Buffer:
@@ -219,10 +231,12 @@ class Buffer:
     @staticmethod
     def get_low_latency_rdma_size_hint(
         num_max_dispatch_tokens_per_rank: int, hidden: int, num_ranks: int, num_experts: int, 
-        enable_dispatch_ll_layered: bool = False, quant_group_size: int = 0
+        enable_dispatch_ll_layered: bool = False, quant_group_size: int = 0, *, num_topk: int = 8
     ) -> int:
         """
         Get a minimum size requirement for the RDMA buffer. The size calculation will be done with BF16.
+
+        The native layout allocates by token and expert capacity, independent of num_topk.
 
         Arguments:
             num_max_dispatch_tokens_per_rank: the maximum number of tokens to dispatch, all the ranks must hold the same value.
@@ -832,7 +846,8 @@ class Buffer:
         return combined_x, combined_topk_weights, EventOverlap(event)
 
     def clean_low_latency_buffer(
-        self, num_max_dispatch_tokens_per_rank: int, hidden: int, num_experts: int, quant_group_size: int = 0
+        self, num_max_dispatch_tokens_per_rank: int, hidden: int, num_experts: int,
+        quant_group_size: int = 0, num_topk: int = 8
     ) -> None:
         """
         As low-latency kernels require part of the buffer to be zero-initialized, so it is vital to clean the buffer
@@ -849,10 +864,12 @@ class Buffer:
         self.runtime.clean_low_latency_buffer(num_max_dispatch_tokens_per_rank, hidden, num_experts, quant_group_size)
 
     # noinspection PyTypeChecker
+    @_accept_dispatch_weights
     def low_latency_dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor,
                              num_max_dispatch_tokens_per_rank: int, num_experts: int,
                              quant_type: int = 1, quant_group_size: int = 0, fp8_round_scale: bool = False,
-                             async_finish: bool = False, return_recv_hook: bool = False) -> \
+                             async_finish: bool = False, return_recv_hook: bool = False, *,
+                             topk_weight: Optional[torch.Tensor] = None) -> \
             Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, Tuple, EventOverlap, Callable]:
         """
         A low-latency implementation for dispatching with IBGDA.
