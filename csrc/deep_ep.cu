@@ -1478,7 +1478,8 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                             int num_max_dispatch_tokens_per_rank, int num_experts,
                             bool use_logfmt,
                             bool zero_copy, bool async, bool return_recv_hook,
-                            const std::optional<torch::Tensor>& out) {
+                            const std::optional<torch::Tensor>& out,
+                            int quant_type) {
     EP_HOST_ASSERT(low_latency_mode);
     // combine overlap checks
     EP_HOST_ASSERT((!enable_combine_overlap || return_recv_hook) and "Overlap mode requires return_recv_hook=True");
@@ -1524,11 +1525,14 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
     auto hidden = static_cast<int>(x.size(2));
     auto num_local_experts = num_experts / num_ranks, num_topk = static_cast<int>(topk_weights.size(1));
     auto num_combined_tokens = static_cast<int>(topk_weights.size(0));
-    // The send-only launch returns before the grid barrier. Its paired EP512 receive
+    EP_HOST_ASSERT(quant_type == 0 or quant_type == 1);
+    EP_HOST_ASSERT(not (use_logfmt and quant_type != 0));
+    // The send-only launch returns before the grid barrier. Its paired split receive
     // kernel takes no grid counter, so this split path can skip the zero-fill launch.
     const bool skips_grid_barrier = return_recv_hook && !enable_combine_overlap &&
-        internode_ll::uses_ep512_combine_recv(num_device_sms, num_experts, num_ranks, hidden,
-                                              num_topk, use_logfmt, combine_wait_recv_cost_stats.has_value());
+        internode_ll::uses_fast_combine_recv(num_device_sms, num_experts, num_ranks, hidden,
+                                             num_topk, use_logfmt, quant_type,
+                                             combine_wait_recv_cost_stats.has_value());
     auto counter_options = torch::dtype(torch::kInt32).device(torch::kCUDA);
     auto global_atomic_counter = skips_grid_barrier ? torch::empty({1}, counter_options)
                                                     : torch::zeros({1}, counter_options);
@@ -1572,7 +1576,7 @@ Buffer::low_latency_combine(const torch::Tensor& x, const torch::Tensor& topk_id
                 next_clean_meta.first, next_clean_meta.second,
                 num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
                 num_topk, num_experts, rank, num_ranks,
-                use_logfmt,
+                use_logfmt, quant_type,
                 workspace, num_device_sms, launch_stream,
                 phases, zero_copy);
         };

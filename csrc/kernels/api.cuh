@@ -167,8 +167,9 @@ void dispatch_ll_layered(bool dispatch_ll_dispatch_opt,
                 void* workspace, int num_device_sms,
                 hipStream_t stream, int phases);
 
-bool uses_ep512_combine_recv(int num_device_sms, int num_experts, int num_ranks,
-                             int hidden, int num_topk, bool use_logfmt, bool collect_wait_stats);
+bool uses_fast_combine_recv(int num_device_sms, int num_experts, int num_ranks,
+                            int hidden, int num_topk, bool use_logfmt, int quant_type,
+                            bool collect_wait_stats);
 
 void combine(void* combined_x,
                 void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
@@ -179,7 +180,7 @@ void combine(void* combined_x,
                 int64_t* next_clean, int num_next_clean_int,
                 int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
                 int num_topk, int num_experts, int rank, int num_ranks,
-                bool use_logfmt,
+                bool use_logfmt, int quant_type,
                 void* workspace, int num_device_sms, hipStream_t stream,
                 int phases, bool zero_copy);
 

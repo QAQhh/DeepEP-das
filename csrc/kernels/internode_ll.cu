@@ -626,7 +626,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
 #undef DISPATCH_LAUNCH_CASE
 }
 
-template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kMaxNumWarps=16, bool kCtaFinish=false>
+template <bool kUseLogFMT, int kHidden, int kNumMaxTopk, int kMaxNumWarps=16, bool kCtaFinish=false, bool kUseInt8=false>
 __global__ __launch_bounds__(16 * kWarpSize, 1) void
 combine(void* combined_x,
         void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
@@ -659,7 +659,7 @@ combine(void* combined_x,
     // Message package
     EP_STATIC_ASSERT(kHidden % QUANTIZATION_GROUPSIZE == 0, "Invalid hidden");
 
-    constexpr int bSupportLogFMT = kUseLogFMT && hidden_bf16_int4 % (kWarpSize * 2) == 0;
+    constexpr int bSupportLogFMT = (!kUseInt8) && kUseLogFMT && hidden_bf16_int4 % (kWarpSize * 2) == 0;
     constexpr int kNumSendUnrolls = bSupportLogFMT ? 2 : 1;
     constexpr int kNumRecvUnrolls = bSupportLogFMT ? 2 : 1;
     constexpr int kNumMsgInt4ElemPerWarp = kWarpSize * kNumSendUnrolls;
@@ -670,7 +670,9 @@ combine(void* combined_x,
     constexpr int kNumMetaBytes = kNumDivisions * sizeof(__hip_bfloat162);
     constexpr int kNumSendLogFMTBytes = kNumMsgInt4ElemPerWarp * sizeof(int4);
     constexpr int kNumStages = 3;
-    constexpr int kLogFMTShmemSize = kMaxNumWarps * (kNumStages * kNumSendLogFMTBytes + kNumMetaBytes);
+    constexpr int kLogFMTShmemSize = bSupportLogFMT
+        ? (kMaxNumWarps * (kNumStages * kNumSendLogFMTBytes + kNumMetaBytes))
+        : 16;
     __shared__ uint8_t smem_buffer[kLogFMTShmemSize];
     /////////////////////////////////////////////
 
@@ -744,14 +746,90 @@ combine(void* combined_x,
             uint64_t dst_p2p_ptr = internode::shmem_get_p2p_ptr((void*)dst_ptr, rank, dst_rank);
             int num_send_bytes = hidden * sizeof(hip_bfloat16);
 
-            if (not zero_copy or dst_p2p_ptr != 0) {
+            if (kUseInt8 or not zero_copy or dst_p2p_ptr != 0) {
                 const auto cpy_src_int4_ptr = zero_copy ? reinterpret_cast<int4*>(buf_ptr) : x_int4;
                 const auto cpy_dst_int4_ptr = dst_p2p_ptr == 0 ? reinterpret_cast<int4*>(buf_ptr) : reinterpret_cast<int4*>(dst_p2p_ptr);
 
                 constexpr int kNumIters = hidden_bf16_int4 / kNumMsgInt4ElemPerWarp;
                 EP_STATIC_ASSERT(kNumIters >= 1, "hidden length too small");
 
-                if constexpr (bSupportLogFMT) {
+                if constexpr (kUseInt8) {
+                    constexpr int kNumInt8Vec16 = kHidden / 16;
+                    constexpr int kNumIters16 = (kNumInt8Vec16 + kWarpSize - 1) / kWarpSize;
+                    constexpr int kNumScales = kHidden / QUANTIZATION_GROUPSIZE;
+                    constexpr int kNumScaleInt4 = kNumScales / 4;
+                    constexpr int kInt8SendBytes = kHidden + kNumScales * static_cast<int>(sizeof(float));
+                    EP_STATIC_ASSERT(kNumInt8Vec16 % 32 == 0, "hidden must be multiple of 512");
+                    EP_STATIC_ASSERT(kNumScales % 4 == 0 && kNumScaleInt4 <= kWarpSize, "invalid scale layout");
+                    EP_STATIC_ASSERT(kInt8SendBytes % sizeof(int4) == 0, "Invalid INT8 combine alignment");
+                    EP_STATIC_ASSERT(kInt8SendBytes <= num_bytes_per_slot, "INT8 combine exceeds slot size");
+
+                    auto* dst_int4_ptr = reinterpret_cast<int4*>(cpy_dst_int4_ptr);
+                    auto* dst_scale_int4_ptr = reinterpret_cast<int4*>(reinterpret_cast<uint8_t*>(cpy_dst_int4_ptr) + kHidden);
+                    int4 my_scale_vec = make_int4(0, 0, 0, 0);
+
+                    #pragma unroll
+                    for (int iter_idx = 0; iter_idx < kNumIters16; ++iter_idx) {
+                        const int base16 = iter_idx * kWarpSize;
+                        const int vec16_idx = base16 + lane_id;
+                        const bool active = (vec16_idx < kNumInt8Vec16);
+                        int4 src0 = active ? ld_direct_global(cpy_src_int4_ptr + vec16_idx * 2 + 0) : make_int4(0, 0, 0, 0);
+                        int4 src1 = active ? ld_direct_global(cpy_src_int4_ptr + vec16_idx * 2 + 1) : make_int4(0, 0, 0, 0);
+                        const auto bf0 = reinterpret_cast<const hip_bfloat16*>(&src0);
+                        const auto bf1 = reinterpret_cast<const hip_bfloat16*>(&src1);
+                        float v[16];
+                        float amax = 0.0f;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            v[j] = static_cast<float>(bf0[j]);
+                            amax = fmaxf(amax, fabsf(v[j]));
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            v[8 + j] = static_cast<float>(bf1[j]);
+                            amax = fmaxf(amax, fabsf(v[8 + j]));
+                        }
+                        // 8 lanes * 16 elems = 128-channel group max (3 shuffles, 0 LDS)
+                        amax = fmaxf(amax, shfl_xor(amax, 4));
+                        amax = fmaxf(amax, shfl_xor(amax, 2));
+                        amax = fmaxf(amax, shfl_xor(amax, 1));
+
+                        const float scale_inv = amax * kFinfoAmaxInvInt8;
+                        const float scale = (amax > 0.0f) ? (kFinfoAmaxInt8 / amax) : 0.0f;
+
+                        int4 q16;
+                        auto* q_i8 = reinterpret_cast<int8_t*>(&q16);
+                        #pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            q_i8[j] = static_cast<int8_t>(__float2int_rn(v[j] * scale));
+                        }
+                        if (active) {
+                            st_na_global(dst_int4_ptr + vec16_idx, q16);
+                        }
+
+                        if (base16 + 32 <= kNumInt8Vec16) {
+                            int4 sc_lo = make_int4(
+                                __float_as_int(shfl_sync(scale_inv, 0)),
+                                __float_as_int(shfl_sync(scale_inv, 8)),
+                                __float_as_int(shfl_sync(scale_inv, 16)),
+                                __float_as_int(shfl_sync(scale_inv, 24)));
+                            if (lane_id == iter_idx * 2 + 0) my_scale_vec = sc_lo;
+                        }
+                        if (base16 + 64 <= kNumInt8Vec16) {
+                            int4 sc_hi = make_int4(
+                                __float_as_int(shfl_sync(scale_inv, 32)),
+                                __float_as_int(shfl_sync(scale_inv, 40)),
+                                __float_as_int(shfl_sync(scale_inv, 48)),
+                                __float_as_int(shfl_sync(scale_inv, 56)));
+                            if (lane_id == iter_idx * 2 + 1) my_scale_vec = sc_hi;
+                        }
+                    }
+                    syncwarp();
+                    if (lane_id < kNumScaleInt4) {
+                        st_na_global(dst_scale_int4_ptr + lane_id, my_scale_vec);
+                    }
+                    num_send_bytes = kInt8SendBytes;
+                } else if constexpr (bSupportLogFMT) {
                     int logfmt_offset_bytes = kNumMetaBytes;
                     constexpr int kNumInt4PerDivision = 128 / kNumElemsPerInt4;
                     int encoded_bytes[kNumStages];
@@ -857,7 +935,8 @@ combine(void* combined_x,
             if (p2p_ptr == 0) {  // RDMA
                 internode_ll_long_atomic_add(dst_ptr, 1, num_ranks, dst_rank, local_expert_idx);
             } else {
-                st_na_release(reinterpret_cast<int *>(p2p_ptr), 1);
+                __threadfence_system();
+                st_release_sys_global(reinterpret_cast<int *>(p2p_ptr), 1);
             }
 
             if constexpr (!kCtaFinish)
@@ -944,7 +1023,18 @@ LOW_LATENCY_COMBINE_RECV:
                 auto rdma_buffer_type = reinterpret_cast<const uint8_t*>(reinterpret_cast<uint8_t*>(rdma_recv_x) +
                     (topk_idx_reg * num_max_dispatch_tokens_per_rank + token_idx) * num_bytes_per_slot);
 
-                if constexpr(bSupportLogFMT) {
+                if constexpr (kUseInt8) {
+                    const int vec_idx = w_i * kWarpSize + lane_id;
+                    const int scale_idx = vec_idx >> 4;
+                    int2 tmp_q8 = ld_nc_global(reinterpret_cast<const int2*>(rdma_buffer_type) + vec_idx);
+                    const float scale_inv = __ldg(reinterpret_cast<const float*>(rdma_buffer_type + kHidden) + scale_idx);
+                    const float w_scale = scale_inv * topk_weight_reg;
+                    const auto x_i8 = reinterpret_cast<const int8_t*>(&tmp_q8);
+                    #pragma unroll
+                    for (int k = 0; k < kNumElemsPerInt4; ++k) {
+                        combined_values[k] += static_cast<float>(x_i8[k]) * w_scale;
+                    }
+                } else if constexpr(bSupportLogFMT) {
                     const uint8_t* data_buffer = rdma_buffer_type + kNumMetaBytes;
 
                     if(w_i == 0) {
@@ -1029,32 +1119,38 @@ __device__ __forceinline__ bool wait_combine_ep512_flag(const int64_t* flags, in
     return true;
 }
 
-__global__ __launch_bounds__(512) void combine_recv_ep512(
+template <int kHidden>
+__global__ __launch_bounds__(256) void combine_recv_split_int8(
         void* combined_x, const void* recv_x, const int64_t* flags,
         const int64_t* topk_idx, const float* topk_weights,
-        int num_tokens, int capacity, int rank) {
-    constexpr int kLocalExperts = 64;
-    constexpr int kHidden = 4096;
-    constexpr int kTopK = 6;
-    constexpr int kElems = sizeof(int4) / sizeof(hip_bfloat16);
-    constexpr int kVectors = kHidden / kElems;
+        int num_tokens, int num_topk, int num_experts, int num_ranks,
+        int capacity, int rank) {
+    constexpr int kVectors16 = kHidden / 16;
+    constexpr int kOutVec8 = kHidden / 8;
+    constexpr int kNumScales = kHidden / QUANTIZATION_GROUPSIZE;
+    constexpr int kMaxTopK = 11;
     constexpr int kSlotBytes = kHidden * sizeof(hip_bfloat16)
-        + (kHidden / QUANTIZATION_GROUPSIZE) * sizeof(__hip_bfloat162);
-    static_assert(kVectors == 512 && kSlotBytes % sizeof(int4) == 0);
+        + kNumScales * sizeof(__hip_bfloat162);
+    static_assert(kSlotBytes % sizeof(int4) == 0);
+
     const int tid = threadIdx.x;
     if (blockIdx.x == 0) {
-        if (!wait_combine_ep512_flag(flags, tid)) {
-            printf("Warning: DeepEP timeout for combine receive, rank %d, local_expert_idx %d, src_rank %d\n",
-                   rank, tid % kLocalExperts, tid / kLocalExperts);
+        const int num_local_experts = num_experts / num_ranks;
+        for (int expert = tid; expert < num_experts; expert += 256) {
+            if (!wait_combine_ep512_flag(flags, expert)) {
+                printf("Warning: DeepEP timeout for combine receive, rank %d, local_expert_idx %d, src_rank %d\n",
+                       rank, expert % num_local_experts, expert / num_local_experts);
+            }
         }
         return;
     }
 
-    __shared__ int ids[kTopK];
-    __shared__ float weights[kTopK];
+    __shared__ int ids[kMaxTopK];
+    __shared__ float weights[kMaxTopK];
+
     for (int token = blockIdx.x - 1; token < num_tokens; token += gridDim.x - 1) {
-        if (tid < kTopK) {
-            const int i = token * kTopK + tid;
+        if (tid < num_topk) {
+            const int i = token * num_topk + tid;
             const int expert = static_cast<int>(__ldg(topk_idx + i));
             ids[tid] = expert;
             weights[tid] = __ldg(topk_weights + i);
@@ -1063,33 +1159,137 @@ __global__ __launch_bounds__(512) void combine_recv_ep512(
         }
         __syncthreads();
 
-        float sums[kElems] = {};
-        #pragma unroll
-        for (int i = 0; i < kTopK; ++i) {
-            if (ids[i] < 0)
-                continue;
-            const size_t slot = static_cast<size_t>(ids[i]) * capacity + token;
-            const auto row = static_cast<const uint8_t*>(recv_x) + slot * kSlotBytes;
-            int4 packed = ld_nc_global(reinterpret_cast<const int4*>(row) + tid);
-            const auto values = reinterpret_cast<const hip_bfloat16*>(&packed);
+        for (int vec16 = tid; vec16 < kVectors16; vec16 += 256) {
+            float sums[16] = {};
+            const int scale_idx = vec16 >> 3;
+            auto accum_expert = [&](int i) {
+                const int expert = ids[i];
+                if (expert < 0)
+                    return;
+                const size_t slot = static_cast<size_t>(expert) * capacity + token;
+                const auto row = static_cast<const uint8_t*>(recv_x) + slot * kSlotBytes;
+                const float ws = __ldg(reinterpret_cast<const float*>(row + kHidden) + scale_idx) * weights[i];
+                int4 q16 = ld_nc_global(reinterpret_cast<const int4*>(row) + vec16);
+                const auto values = reinterpret_cast<const int8_t*>(&q16);
+                #pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    sums[j] += static_cast<float>(values[j]) * ws;
+            };
+
+            if (num_topk == 6) {
+                #pragma unroll
+                for (int i = 0; i < 6; ++i) accum_expert(i);
+            } else if (num_topk == 8) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) accum_expert(i);
+            } else {
+                for (int i = 0; i < num_topk; ++i) accum_expert(i);
+            }
+
+            int4 out0, out1;
+            auto v0 = reinterpret_cast<hip_bfloat16*>(&out0);
+            auto v1 = reinterpret_cast<hip_bfloat16*>(&out1);
             #pragma unroll
-            for (int j = 0; j < kElems; ++j)
-                sums[j] += static_cast<float>(values[j]) * weights[i];
+            for (int j = 0; j < 8; ++j) {
+                v0[j] = static_cast<hip_bfloat16>(sums[j]);
+                v1[j] = static_cast<hip_bfloat16>(sums[8 + j]);
+            }
+            auto* out_row = static_cast<int4*>(combined_x) + static_cast<size_t>(token) * kOutVec8;
+            out_row[vec16 * 2 + 0] = out0;
+            out_row[vec16 * 2 + 1] = out1;
         }
-        int4 packed;
-        auto values = reinterpret_cast<hip_bfloat16*>(&packed);
-        #pragma unroll
-        for (int j = 0; j < kElems; ++j)
-            values[j] = static_cast<hip_bfloat16>(sums[j]);
-        static_cast<int4*>(combined_x)[static_cast<size_t>(token) * kVectors + tid] = packed;
         __syncthreads();
     }
 }
 
-bool uses_ep512_combine_recv(int num_device_sms, int num_experts, int num_ranks,
-                             int hidden, int num_topk, bool use_logfmt, bool collect_wait_stats) {
-    return num_device_sms == 80 && num_experts == 512 && num_ranks == 8 && hidden == 4096 &&
-           num_topk == 6 && !use_logfmt && !collect_wait_stats;
+template <int kHidden>
+__global__ __launch_bounds__(512) void combine_recv_split_bf16(
+        void* combined_x, const void* recv_x, const int64_t* flags,
+        const int64_t* topk_idx, const float* topk_weights,
+        int num_tokens, int num_topk, int num_experts, int num_ranks,
+        int capacity, int rank) {
+    constexpr int kElems = sizeof(int4) / sizeof(hip_bfloat16);
+    constexpr int kVectors = kHidden / kElems;
+    constexpr int kNumScales = kHidden / QUANTIZATION_GROUPSIZE;
+    constexpr int kMaxTopK = 11;
+    constexpr int kSlotBytes = kHidden * sizeof(hip_bfloat16)
+        + kNumScales * sizeof(__hip_bfloat162);
+    static_assert(kSlotBytes % sizeof(int4) == 0);
+
+    const int tid = threadIdx.x;
+    if (blockIdx.x == 0) {
+        const int num_local_experts = num_experts / num_ranks;
+        for (int expert = tid; expert < num_experts; expert += 512) {
+            if (!wait_combine_ep512_flag(flags, expert)) {
+                printf("Warning: DeepEP timeout for combine receive, rank %d, local_expert_idx %d, src_rank %d\n",
+                       rank, expert % num_local_experts, expert / num_local_experts);
+            }
+        }
+        return;
+    }
+
+    __shared__ int ids[kMaxTopK];
+    __shared__ float weights[kMaxTopK];
+
+    for (int token = blockIdx.x - 1; token < num_tokens; token += gridDim.x - 1) {
+        if (tid < num_topk) {
+            const int i = token * num_topk + tid;
+            const int expert = static_cast<int>(__ldg(topk_idx + i));
+            ids[tid] = expert;
+            weights[tid] = __ldg(topk_weights + i);
+            if (expert >= 0)
+                wait_combine_ep512_flag(flags, expert);
+        }
+        __syncthreads();
+
+        for (int vec = tid; vec < kVectors; vec += 512) {
+            float sums[kElems] = {};
+            auto accum_expert = [&](int i) {
+                const int expert = ids[i];
+                if (expert < 0)
+                    return;
+                const size_t slot = static_cast<size_t>(expert) * capacity + token;
+                const auto row = static_cast<const uint8_t*>(recv_x) + slot * kSlotBytes;
+                int4 packed = ld_nc_global(reinterpret_cast<const int4*>(row) + vec);
+                const auto values = reinterpret_cast<const hip_bfloat16*>(&packed);
+                const float w = weights[i];
+                #pragma unroll
+                for (int j = 0; j < kElems; ++j)
+                    sums[j] += static_cast<float>(values[j]) * w;
+            };
+
+            if (num_topk == 6) {
+                #pragma unroll
+                for (int i = 0; i < 6; ++i) accum_expert(i);
+            } else if (num_topk == 8) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) accum_expert(i);
+            } else {
+                for (int i = 0; i < num_topk; ++i) accum_expert(i);
+            }
+
+            int4 packed;
+            auto values = reinterpret_cast<hip_bfloat16*>(&packed);
+            #pragma unroll
+            for (int j = 0; j < kElems; ++j)
+                values[j] = static_cast<hip_bfloat16>(sums[j]);
+            static_cast<int4*>(combined_x)[static_cast<size_t>(token) * kVectors + vec] = packed;
+        }
+        __syncthreads();
+    }
+}
+
+bool uses_fast_combine_recv(int num_device_sms, int num_experts, int num_ranks,
+                            int hidden, int num_topk, bool use_logfmt, int quant_type,
+                            bool collect_wait_stats) {
+    const bool supported_hidden =
+        hidden == 2048 || hidden == 2560 || hidden == 3072 || hidden == 3584 ||
+        hidden == 4096 || hidden == 5120 || hidden == 6144 || hidden == 7168 ||
+        hidden == 8192;
+    return supported_hidden && num_device_sms > 0 && num_experts > 0 && num_experts <= 1024 &&
+           num_ranks > 0 && (num_experts % num_ranks == 0) &&
+           num_topk > 0 && num_topk <= 11 && !use_logfmt &&
+           (quant_type == 0 || quant_type == 1) && !collect_wait_stats;
 }
 
 void combine(void* combined_x,
@@ -1101,18 +1301,29 @@ void combine(void* combined_x,
              int64_t* next_clean, int num_next_clean_int,
              int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
              int num_topk, int num_experts, int rank, int num_ranks,
-             bool use_logfmt,
+             bool use_logfmt, int quant_type,
              void* workspace, int num_device_sms, hipStream_t stream,
              int phases, bool zero_copy) {
     if (phases == LOW_LATENCY_RECV_PHASE &&
-        uses_ep512_combine_recv(num_device_sms, num_experts, num_ranks, hidden, num_topk,
-                               use_logfmt, combine_wait_recv_cost_stats != nullptr)) {
-        const int blocks = 1 + min(num_combined_tokens, 32);
-        SETUP_LAUNCH_CONFIG(blocks, 512, stream);
-        auto recv_func = combine_recv_ep512;
-        LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, recv_func, combined_x, rdma_recv_x, rdma_recv_flag,
-                                      topk_idx, topk_weights, num_combined_tokens,
-                                      num_max_dispatch_tokens_per_rank, rank);
+        uses_fast_combine_recv(num_device_sms, num_experts, num_ranks, hidden, num_topk,
+                               use_logfmt, quant_type, combine_wait_recv_cost_stats != nullptr)) {
+        const int blocks = 1 + min(num_combined_tokens, 64);
+        const int threads = (quant_type == 1) ? 256 : 512;
+        SETUP_LAUNCH_CONFIG(blocks, threads, stream);
+#define COMBINE_RECV_SPLIT_CASE(h)                                              \
+  {                                                                             \
+    auto recv_func = (quant_type == 1) ?                                        \
+        combine_recv_split_int8<h> :                                            \
+        combine_recv_split_bf16<h>;                                             \
+    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, recv_func, combined_x, rdma_recv_x,     \
+                                  rdma_recv_flag, topk_idx, topk_weights,       \
+                                  num_combined_tokens, num_topk, num_experts,   \
+                                  num_ranks, num_max_dispatch_tokens_per_rank,  \
+                                  rank);                                        \
+  }                                                                             \
+  break
+        SWITCH_HIDDEN(COMBINE_RECV_SPLIT_CASE);
+#undef COMBINE_RECV_SPLIT_CASE
         return;
     }
     constexpr int kMaxNumWarps = 8;
@@ -1131,27 +1342,30 @@ void combine(void* combined_x,
     EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
     EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
 
-#define COMBINE_LAUNCH_CASE(hidden)                                            \
-  {                                                                            \
-    auto combine_func = use_logfmt ?                                           \
-         combine<true, hidden, kNumMaxTopk, kMaxNumWarps> :                    \
-         combine<false, hidden, kNumMaxTopk, kMaxNumWarps>;                    \
-    if constexpr (hidden == 4096) {                                            \
-        if (phases == LOW_LATENCY_SEND_PHASE && num_device_sms == 80 &&        \
-            num_experts == 512 && num_ranks == 8 && num_topk == 6 &&           \
-            !use_logfmt)                                                       \
-            combine_func = combine<false, 4096, kNumMaxTopk, kMaxNumWarps, true>; \
-    }                                                                          \
-    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_func,                          \
-        combined_x, rdma_recv_x, rdma_recv_flag, rdma_send_x,                  \
-        x, topk_idx, topk_weights, src_info, layout_range,                     \
-        global_atomic_counter, combine_wait_recv_cost_stats,                   \
-        next_clean, num_next_clean_int,                                        \
-        atomic_clean_flag, num_combined_tokens, hidden,                        \
-        num_topk, num_max_dispatch_tokens_per_rank,                            \
-        num_experts, rank, num_ranks,                                          \
-        num_warp_groups, num_warps_per_group, phases, zero_copy);              \
-  }                                                                            \
+#define COMBINE_LAUNCH_CASE(hidden)                                                  \
+  {                                                                                  \
+    auto combine_func = use_logfmt ?                                                 \
+         combine<true, hidden, kNumMaxTopk, kMaxNumWarps, false, false> :            \
+         combine<false, hidden, kNumMaxTopk, kMaxNumWarps, false, false>;            \
+    if (!use_logfmt) {                                                               \
+        if (quant_type == 1) {                                                       \
+            combine_func = (phases == LOW_LATENCY_SEND_PHASE) ?                      \
+                combine<false, hidden, kNumMaxTopk, kMaxNumWarps, true, true> :      \
+                combine<false, hidden, kNumMaxTopk, kMaxNumWarps, false, true>;      \
+        } else if (phases == LOW_LATENCY_SEND_PHASE) {                               \
+            combine_func = combine<false, hidden, kNumMaxTopk, kMaxNumWarps, true, false>; \
+        }                                                                            \
+    }                                                                                \
+    LAUNCH_KERNEL_NON_COOPERATIVE(&cfg, combine_func,                                \
+        combined_x, rdma_recv_x, rdma_recv_flag, rdma_send_x,                        \
+        x, topk_idx, topk_weights, src_info, layout_range,                           \
+        global_atomic_counter, combine_wait_recv_cost_stats,                         \
+        next_clean, num_next_clean_int,                                              \
+        atomic_clean_flag, num_combined_tokens, hidden,                              \
+        num_topk, num_max_dispatch_tokens_per_rank,                                  \
+        num_experts, rank, num_ranks,                                                \
+        num_warp_groups, num_warps_per_group, phases, zero_copy);                    \
+  }                                                                                  \
   break
 
     SETUP_LAUNCH_CONFIG(num_sms, num_warps * kWarpSize, stream);

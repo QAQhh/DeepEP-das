@@ -140,7 +140,10 @@ class Buffer:
             # if self.num_rdma_bytes > (1 << 30):
             #     rocshmem_num_rdma_bytes = ((self.num_rdma_bytes + (1 << 31) - 1) // (1 << 31)) * (1 << 31)
             #     os.environ["ROCSHMEM_HEAP_SIZE"] = str(rocshmem_num_rdma_bytes)
-            if self.group_size <= 8:
+            if self.num_rdma_bytes > 0 and os.environ.get("ROCSHMEM_HEAP_SIZE") is None:
+                heap_bytes = ((max(self.num_rdma_bytes, 1 << 30) * 2 + (1 << 30) - 1) // (1 << 30)) * (1 << 30)
+                os.environ["ROCSHMEM_HEAP_SIZE"] = str(heap_bytes)
+            if self.group_size <= 8 and os.environ.get("ROCSHMEM_BACKEND") is None:
                 os.environ["ROCSHMEM_BACKEND"] = "ipc"
 
             # Synchronize using the root ID
@@ -869,7 +872,8 @@ class Buffer:
                              num_max_dispatch_tokens_per_rank: int, num_experts: int,
                              quant_type: int = 1, quant_group_size: int = 0, fp8_round_scale: bool = False,
                              async_finish: bool = False, return_recv_hook: bool = False, *,
-                             topk_weight: Optional[torch.Tensor] = None) -> \
+                             topk_weight: Optional[torch.Tensor] = None,
+                             ll_route_hint: object = None) -> \
             Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor, Tuple, EventOverlap, Callable]:
         """
         A low-latency implementation for dispatching with IBGDA.
@@ -953,7 +957,9 @@ class Buffer:
                             use_logfmt: bool = False,
                             zero_copy: bool = False, async_finish: bool = False,
                             return_recv_hook: bool = False, out: Optional[torch.Tensor] = None,
-                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None) -> \
+                            combine_wait_recv_cost_stats: Optional[torch.Tensor] = None,
+                            quant_type: int = 0,
+                            ll_route_hint: object = None) -> \
             Tuple[torch.Tensor, EventOverlap, Callable]:
         """
         A low-latency implementation for combining tokens (reduce **with weights**) with IBGDA.
@@ -989,13 +995,16 @@ class Buffer:
             event: the event after executing the kernel (valid only if `async_finish` is set).
             hook: the receiving hook function (valid only if `return_recv_hook` is set).
         """
+        _ = ll_route_hint
         src_info, layout_range, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
         combined_x, event, hook = self.runtime.low_latency_combine(x, topk_idx, topk_weights, src_info, layout_range,
                                                                    packed_recv_count, comp_signal, block_m, threshold, num_sms,
-                                                                   combine_wait_recv_cost_stats, 
+                                                                   combine_wait_recv_cost_stats,
                                                                    num_max_dispatch_tokens_per_rank, num_experts,
-                                                                   use_logfmt, zero_copy, async_finish, return_recv_hook, out)
-        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x)
+                                                                   use_logfmt, zero_copy, async_finish, return_recv_hook, out,
+                                                                   quant_type)
+        tensors_to_record = (x, topk_idx, topk_weights, src_info, layout_range, combined_x,
+                             packed_recv_count, comp_signal)
         return combined_x, EventOverlap(event, tensors_to_record if async_finish else None), hook
 
     def get_next_low_latency_combine_buffer(self, handle: object):
